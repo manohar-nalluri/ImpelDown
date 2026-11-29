@@ -120,5 +120,8 @@ kotlin {
 }
 
 dependencies {
-    // Intentionally empty: no AndroidX, no Material, no third-party libraries.
+    // Intentionally empty at runtime: no AndroidX, no Material, no third-party libraries.
+
+    // Test-only. Never packaged into the APK, so the release stays ~154 KB.
+    testImplementation("junit:junit:4.13.2")
 }
