@@ -126,11 +126,16 @@ usual cause (Play Protect rejecting an *Android Debug* signed, v2-only APK). If 
 — keep the first one Play Protect accepts. Each has its own package name and label, so they can
 coexist on the phone and you can tell them apart.
 
-| File | Package | Accessibility | Device admin | Sleep timer locks the phone? |
-|---|---|---|---|---|
-| `dist/ImpelDown.apk` | `com.impel.touchlock` | yes | yes | yes |
-| `dist/ImpelDown-lite.apk` | `com.impel.impeldown.lite` | **no** | yes | yes |
-| `dist/ImpelDown-min.apk` | `com.impel.impeldown.min` | **no** | **no** | no — counts down and notifies only |
+| File | Package | Accessibility | Device admin | Sleep timer locks the phone? | Settings shows |
+|---|---|---|---|---|---|
+| `dist/ImpelDown.apk` | `com.impel.touchlock` | yes | yes | yes | every permission / lock row |
+| `dist/ImpelDown-lite.apk` | `com.impel.impeldown.lite` | **no** | yes | yes | no Accessibility row |
+| `dist/ImpelDown-min.apk` | `com.impel.impeldown.min` | **no** | **no** | no — counts down and notifies only | neither Accessibility nor Device admin row |
+
+Settings derives those extra rows from the components actually declared in its own manifest, so
+lite/min no longer offer an *Accessibility → Open* control for a service they do not ship, and min
+no longer offers a *Device admin → Enable* control or an *Accessibility action* lock method. The
+live pill preview in the status card is present on all three variants.
 
 ```
 https://github.com/manohar-nalluri/ImpelDown/raw/main/dist/ImpelDown.apk
@@ -144,9 +149,11 @@ they declare the same capabilities malware wants. Three matter here: the **acces
 admin** (`force-lock`) and `SYSTEM_ALERT_WINDOW`. `-lite` drops the accessibility service, `-min`
 drops device admin as well. The overlay permission cannot be dropped — it *is* the app.
 
-The variants are produced by temporary edits — a different `applicationId`, `versionName`, app
-label, and the manifest blocks above — which are reverted before committing, so the tracked source
-remains a single clean tree. Only `dist/*.apk` is un-ignored; refresh those files after a rebuild.
+The variants are produced by temporary edits — a different `applicationId`, `versionName` suffix,
+app label, and the manifest blocks above — which are reverted before committing, so the tracked
+source remains a single clean tree. Derive the `-lite` / `-min` suffix from the tree's current
+`versionName` rather than hard-coding an old one (any local rebuild helper must do this). Only
+`dist/*.apk` is un-ignored; refresh those files in a release ticket, never in a fix-only one.
 
 ---
 
@@ -178,11 +185,15 @@ Presence is the part that makes it feel like the original counter rather than a 
 | Locked or dimmed | **hidden**; any touch on the screen reveals it for 5 s at **100 %** |
 | Sleep timer running, accessibility on | hidden; a touch reveals the countdown for 5 s |
 | Sleep timer running, no accessibility | stays visible and compact; tap it to bring back the countdown |
-| Own settings screen in front | hidden (the preview inside the app shows the pill instead) |
+| Own settings screen in front | hidden on **all three variants** — the pill window stays mounted at alpha 0 and ignores taps; the preview inside the app shows the pill instead |
 
 There is no semi-transparent idle state any more. The fade-to-12 % behaviour of 1.0 was the reason
 the pill disappeared into a black dim; the app now either shows the pill at full opacity or removes
 it from view. The opacity sliders remain for anyone who wants the old, softer look.
+
+Because the hidden pill window is still hit-testable, a tap landing on its old spot while Settings
+is in front is ignored rather than forcing it back to opacity, and every re-stack of the windows
+(timer, lock, dim) re-applies that same hidden alpha.
 
 The idle delay is 2 s and the peek is 5 s; both are constants in `BubbleService`
 (`PEEK_MS`, `idleDelay`). The pill can always be dragged; its position survives a process restart.
@@ -265,6 +276,7 @@ app/src/main/
 ├── java/com/impel/touchlock/
 │   ├── BubbleService.kt                the single foreground service; presence, gestures, timer
 │   ├── PillView.kt                     Canvas-drawn pill: compact / capsule / hold ring / countdown
+│   ├── Variant.kt                      which optional components this build declares (ladder rows)
 │   ├── Design.kt                       palette, type, cards, amber pills, toggle, slider
 │   ├── MenuSheet.kt                    long-press bottom sheet (timer / dim / settings / quit)
 │   ├── LockOverlay.kt                  full-screen touch absorber + reveal-on-tap callback
@@ -295,7 +307,8 @@ only while the countdown is on screen.
 
 ## 5. Testing
 
-Run the reusable unit suite first — it needs no device and pins the design-token contract:
+Run the reusable unit suite first — it needs no device and pins the design-token contract and the
+capability ladder the settings screen exposes:
 
 ```bash
 ./gradlew :app:testDebugUnitTest

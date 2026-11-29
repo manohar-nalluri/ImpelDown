@@ -293,6 +293,9 @@ class BubbleService : Service(),
         lockOverlay?.reattach()
         try {
             wm.addView(view, params)
+            // A window re-add must not resurrect a pill that is deliberately hidden behind our
+            // own settings screen (or still inside its idle peek).
+            view.alpha = targetAlpha()
         } catch (_: Throwable) {
         }
         menu?.reattach()
@@ -559,6 +562,10 @@ class BubbleService : Service(),
         val params = pillParams ?: return false
         val view = pill ?: return false
 
+        // The pill window stays mounted at alpha 0 while Settings is in front, and an invisible
+        // view is still hit-testable. A tap on its old spot must not force it back to opacity.
+        if (ownUiVisible && event.actionMasked == MotionEvent.ACTION_DOWN) return false
+
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 touching = true
@@ -579,7 +586,7 @@ class BubbleService : Service(),
                     // First touch reveals the capsule; it must not act on the same gesture.
                     revealPill(PEEK_MS)
                 } else {
-                    fadeTo(1f, 100L)
+                    fadeTo(targetAlpha(), 100L)
                 }
 
                 if (locked || dimmed) {

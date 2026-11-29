@@ -61,6 +61,10 @@ class SettingsActivity : Activity() {
     private val permissionPills = mutableListOf<StatusPill>()
     private val methodRows = mutableListOf<MethodRow>()
 
+    // Components declared by this variant. The ladder is a manifest-only build edit.
+    private var declaredServices = emptySet<String>()
+    private var declaredReceivers = emptySet<String>()
+
     private var timerTicking = false
 
     // ------------------------------------------------------------------ lifecycle
@@ -124,6 +128,25 @@ class SettingsActivity : Activity() {
 
     // ------------------------------------------------------------------ screen
 
+    /** Component class names declared in this package's manifest. */
+    private fun readDeclaredComponents(flag: Int): Set<String> = try {
+        val info = packageManager.getPackageInfo(packageName, flag)
+        when (flag) {
+            PackageManager.GET_SERVICES ->
+                info.services?.mapNotNull { it.name }?.toSet() ?: emptySet()
+            PackageManager.GET_RECEIVERS ->
+                info.receivers?.mapNotNull { it.name }?.toSet() ?: emptySet()
+            else -> emptySet()
+        }
+    } catch (_: Throwable) {
+        // Never hide full's real controls because of a transient PackageManager failure.
+        when (flag) {
+            PackageManager.GET_SERVICES -> Variant.declaredServicesFallback(packageName)
+            PackageManager.GET_RECEIVERS -> Variant.declaredReceiversFallback(packageName)
+            else -> emptySet()
+        }
+    }
+
     private fun buildScreen() {
         content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -158,6 +181,9 @@ class SettingsActivity : Activity() {
             insets
         }
         setContentView(scroll)
+
+        declaredServices = readDeclaredComponents(PackageManager.GET_SERVICES)
+        declaredReceivers = readDeclaredComponents(PackageManager.GET_RECEIVERS)
 
         buildHeader()
         buildHero()
@@ -279,42 +305,46 @@ class SettingsActivity : Activity() {
             divider = true
         )
 
-        permissionRow(
-            card, "Device admin",
-            "Lets the sleep timer lock the screen.",
-            "Active", "Enable",
-            { Locker.isAdminActive(this) },
-            {
-                if (Locker.isAdminActive(this)) {
-                    try {
-                        getSystemService(DevicePolicyManager::class.java)
-                            .removeActiveAdmin(Locker.adminComponent(this))
-                        toast("Device admin removed")
-                    } catch (_: Throwable) {
+        if (Variant.showsDeviceAdmin(declaredReceivers)) {
+            permissionRow(
+                card, "Device admin",
+                "Lets the sleep timer lock the screen.",
+                "Active", "Enable",
+                { Locker.isAdminActive(this) },
+                {
+                    if (Locker.isAdminActive(this)) {
+                        try {
+                            getSystemService(DevicePolicyManager::class.java)
+                                .removeActiveAdmin(Locker.adminComponent(this))
+                            toast("Device admin removed")
+                        } catch (_: Throwable) {
+                        }
+                        refresh()
+                    } else {
+                        openSafely(
+                            Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
+                                .putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, Locker.adminComponent(this))
+                                .putExtra(
+                                    DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                                    "Used only for the sleep timer and the “lock now” action."
+                                )
+                        )
                     }
-                    refresh()
-                } else {
-                    openSafely(
-                        Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
-                            .putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, Locker.adminComponent(this))
-                            .putExtra(
-                                DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                                "Used only for the sleep timer and the “lock now” action."
-                            )
-                    )
-                }
-            },
-            divider = true
-        )
+                },
+                divider = true
+            )
+        }
 
-        permissionRow(
-            card, "Accessibility",
-            "Optional. Wakes the pill on any touch, locks without admin.",
-            "Enabled", "Open",
-            { Locker.isAccessibilityEnabled(this) },
-            { openSafely(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
-            divider = true
-        )
+        if (Variant.showsAccessibility(declaredServices)) {
+            permissionRow(
+                card, "Accessibility",
+                "Optional. Wakes the pill on any touch, locks without admin.",
+                "Enabled", "Open",
+                { Locker.isAccessibilityEnabled(this) },
+                { openSafely(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+                divider = true
+            )
+        }
 
         card.addView(Design.dividerMargins(this, 14f, 14f))
         val battery = LinearLayout(this).apply {
@@ -510,23 +540,29 @@ class SettingsActivity : Activity() {
         content.addView(card)
 
         methodRows.clear()
-        card.addView(
-            methodRow(
-                Prefs.LOCK_METHOD_ADMIN,
-                "Device admin",
-                "lockNow() — simplest, works offline."
+        val showAdmin = Variant.showsDeviceAdmin(declaredReceivers)
+        val showA11y = Variant.showsAccessibility(declaredServices)
+        if (showAdmin) {
+            card.addView(
+                methodRow(
+                    Prefs.LOCK_METHOD_ADMIN,
+                    "Device admin",
+                    "lockNow() — simplest, works offline."
+                )
             )
-        )
-        card.addView(Design.dividerMargins(this, 4f, 4f))
-        card.addView(
-            methodRow(
-                Prefs.LOCK_METHOD_ACCESSIBILITY,
-                "Accessibility action",
-                "Android 9+ lock action, no device admin."
+            if (showA11y) card.addView(Design.dividerMargins(this, 4f, 4f))
+        }
+        if (showA11y) {
+            card.addView(
+                methodRow(
+                    Prefs.LOCK_METHOD_ACCESSIBILITY,
+                    "Accessibility action",
+                    "Android 9+ lock action, no device admin."
+                )
             )
-        )
+        }
 
-        card.addView(Design.dividerMargins(this, 12f, 12f))
+        if (showAdmin || showA11y) card.addView(Design.dividerMargins(this, 12f, 12f))
         val zeroRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
