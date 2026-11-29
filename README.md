@@ -29,7 +29,9 @@ Compose, no network permission, no wakelocks, no polling. Release APK ≈ **154 
 ## 1. Build
 
 Requirements: JDK 17+ and an Android SDK with **platform 35** and **build-tools 35.0.1**.
-Nothing else is downloaded — the app module has no dependencies at all. The three typefaces
+Nothing else is downloaded for the app itself — it has **no runtime dependencies**. The only
+build dependency is JUnit, declared in `testImplementation` for the local unit suite; it is never
+packaged into the APK. The three typefaces
 (Cabinet Grotesk Extrabold/Medium and Instrument Sans Regular) live in `res/font/` and are the
 only binary assets in the app.
 
@@ -293,7 +295,15 @@ only while the countdown is on screen.
 
 ## 5. Testing
 
-Everything below was exercised on a headless **Android 15 (API 35)** emulator, arm64.
+Run the reusable unit suite first — it needs no device and pins the design-token contract:
+
+```bash
+./gradlew :app:testDebugUnitTest
+```
+
+Only new behaviour, test changes and paths a unit test cannot reach (overlays, device-admin
+lock, timers, sideloading) need the device checks below. Everything below was exercised on a
+headless **Android 15 (API 35)** emulator, arm64.
 
 ```bash
 # 1. bubble appears at top-centre, drag it, let it snap to an edge
@@ -397,8 +407,10 @@ periodic work in the app, and it is started and stopped with the pill's visibili
 
 * Kotlin, native Android, `android.view` views built in code for the pill and every overlay;
   the settings screen is also built in code from the `Design` tokens — there is no layout XML.
-* **No third-party libraries** — no Hilt, Room, Retrofit, Glide, no AndroidX, no Material, no
-  Compose. `dependencies { }` in `app/build.gradle.kts` is genuinely empty.
+* **No third-party libraries in the app** — no Hilt, Room, Retrofit, Glide, no AndroidX, no
+  Material, no Compose. The only dependency is a board-approved, **test-only** exception:
+  `testImplementation("junit:junit:4.13.2")`, used by `:app:testDebugUnitTest` and never packaged
+  into the APK. Runtime `dependencies { }` is otherwise empty.
 * `minSdk 26`, `targetSdk 35`, R8 + resource shrinking on release, VectorDrawable/Canvas icons
   only, no bitmap assets anywhere.
 * One foreground service, everything on the main looper, event-driven only: no polling, no
