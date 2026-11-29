@@ -13,10 +13,19 @@ import android.view.WindowManager
  * A window that swallows every touch that lands on it. `onTouchEvent` always returns true, so
  * nothing is ever passed on to the app underneath.
  *
+ * Every `ACTION_DOWN` is also forwarded to [onTouchDown]: the touch lock is a full-screen modal
+ * window, which makes it the one place where the app can observe a tap anywhere on the screen
+ * *without* the optional accessibility service. That is what powers "tap anywhere → the pill
+ * appears with Hold to unlock".
+ *
  * @param color background colour (transparent for the touch lock, opaque black for dim).
  */
 @SuppressLint("ViewConstructor") // Always created in code, never inflated from XML.
-internal class TouchBlockerView(context: Context, color: Int) : View(context) {
+internal class TouchBlockerView(
+    context: Context,
+    color: Int,
+    private val onTouchDown: (() -> Unit)? = null
+) : View(context) {
 
     init {
         setBackgroundColor(color)
@@ -25,7 +34,10 @@ internal class TouchBlockerView(context: Context, color: Int) : View(context) {
     }
 
     //noinspection ClickableViewAccessibility
-    override fun onTouchEvent(event: MotionEvent): Boolean = true
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) onTouchDown?.invoke()
+        return true
+    }
 
     override fun performClick(): Boolean = super.performClick()
 }
@@ -37,7 +49,10 @@ internal class TouchBlockerView(context: Context, color: Int) : View(context) {
  * the display — status bar and navigation area included — is delivered here first. It is also
  * `FLAG_NOT_FOCUSABLE`, so the app underneath keeps its input focus and keeps playing.
  */
-class LockOverlay(private val ctx: Context) {
+class LockOverlay(
+    private val ctx: Context,
+    private val onTouchDown: (() -> Unit)? = null
+) {
 
     private val wm = ctx.getSystemService(WindowManager::class.java)
     private var view: View? = null
@@ -47,7 +62,7 @@ class LockOverlay(private val ctx: Context) {
 
     fun show() {
         if (view != null) return
-        val v = TouchBlockerView(ctx, Color.TRANSPARENT)
+        val v = TouchBlockerView(ctx, Color.TRANSPARENT, onTouchDown)
         val p = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,

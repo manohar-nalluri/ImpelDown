@@ -48,18 +48,18 @@ object Prefs {
         sp(ctx).edit().putInt(BUBBLE_X, x).putInt(BUBBLE_Y, y).apply()
     }
 
-    fun bubbleSizeDp(ctx: Context): Int = sp(ctx).getInt(BUBBLE_SIZE_DP, 52).coerceIn(36, 68)
+    fun bubbleSizeDp(ctx: Context): Int = sp(ctx).getInt(BUBBLE_SIZE_DP, 50).coerceIn(36, 68)
     fun setBubbleSizeDp(ctx: Context, dp: Int) =
         sp(ctx).edit().putInt(BUBBLE_SIZE_DP, dp.coerceIn(36, 68)).apply()
 
-    fun bubbleAlpha(ctx: Context): Float = sp(ctx).getFloat(BUBBLE_ALPHA, 0.62f).coerceIn(0.1f, 1f)
+    fun bubbleAlpha(ctx: Context): Float = sp(ctx).getFloat(BUBBLE_ALPHA, 1f).coerceIn(0.1f, 1f)
     fun setBubbleAlpha(ctx: Context, v: Float) =
         sp(ctx).edit().putFloat(BUBBLE_ALPHA, v.coerceIn(0.1f, 1f)).apply()
 
     fun idleFade(ctx: Context): Boolean = sp(ctx).getBoolean(IDLE_FADE, true)
     fun setIdleFade(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean(IDLE_FADE, v).apply()
 
-    fun idleAlpha(ctx: Context): Float = sp(ctx).getFloat(IDLE_ALPHA, 0.12f).coerceIn(0f, 1f)
+    fun idleAlpha(ctx: Context): Float = sp(ctx).getFloat(IDLE_ALPHA, 1f).coerceIn(0f, 1f)
     fun setIdleAlpha(ctx: Context, v: Float) =
         sp(ctx).edit().putFloat(IDLE_ALPHA, v.coerceIn(0f, 1f)).apply()
 

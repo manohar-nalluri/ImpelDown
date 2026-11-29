@@ -16,8 +16,14 @@ import android.view.WindowManager
  *
  * `WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_OFF` is 0f, which some devices interpret as
  * "turn the display off"; the service watches for that and falls back to [MIN_VISIBLE].
+ *
+ * Like [LockOverlay], a tap anywhere is forwarded to [onTouchDown] so the pill can be revealed at
+ * full brightness — a black screen with a 12 % pill on it was impossible to find.
  */
-class DimOverlay(private val ctx: Context) {
+class DimOverlay(
+    private val ctx: Context,
+    private val onTouchDown: (() -> Unit)? = null
+) {
 
     private val wm = ctx.getSystemService(WindowManager::class.java)
     private var view: View? = null
@@ -30,7 +36,7 @@ class DimOverlay(private val ctx: Context) {
             setBrightness(brightness)
             return
         }
-        val v = TouchBlockerView(ctx, Color.BLACK)
+        val v = TouchBlockerView(ctx, Color.BLACK, onTouchDown)
         val p = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,

@@ -128,6 +128,7 @@ internal object Notifier {
 
         val builder = Notification.Builder(ctx, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_lock)
+            .setColor(0xFFF5C46B.toInt())
             .setContentTitle(title)
             .setContentText(text)
             .setContentIntent(open)

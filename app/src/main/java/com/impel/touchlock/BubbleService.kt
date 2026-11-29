@@ -25,20 +25,35 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.LinearInterpolator
 import android.widget.Toast
 import kotlin.math.abs
 
 /**
  * The single long-lived component of the app. It owns:
  *
- *  * the floating bubble window (always present while running),
+ *  * the floating pill window (always present while running),
  *  * the full-screen touch-lock window (only while locked),
  *  * the black dim window (only while dimmed),
- *  * the long-press menu window (only while open),
+ *  * the bottom-sheet menu (only while open),
  *  * the sleep timer and the ongoing notification.
  *
- * Everything runs on the main looper. There are no threads, no coroutines, no polling loops and no
- * wakelocks: while the bubble is simply sitting on screen the process is completely idle.
+ * ## Presence
+ *
+ * The pill is not always-opaque. It has three presence levels, which is what makes it feel like
+ * the original's floating counter rather than a permanent smudge on the screen:
+ *
+ *  * **visible** — resting state. Unlocked and with no timer running, the pill simply sits there
+ *    (fully opaque by default; the idle-opacity setting remains for people who want less).
+ *  * **peek** — while locked, dimmed or counting down, the pill is hidden and the *whole screen*
+ *    is its tap target: a tap anywhere (the lock/dim window is full-screen, so this works without
+ *    the accessibility service) brings it back for [PEEK_MS] at full opacity. This is why black
+ *    dim is now usable: the pill pops to 100 %, never 12 %.
+ *  * **hold** — while locked the revealed pill says "Hold to unlock"; keeping a finger on it
+ *    fills an amber ring over [HOLD_UNLOCK_MS] and unlocks at 100 %. A tap alone never unlocks.
+ *
+ * Everything runs on the main looper. The only periodic work in the app is the 1 s countdown
+ * repaint, and it exists only while the countdown is actually on screen.
  */
 class BubbleService : Service(),
     View.OnTouchListener,
@@ -49,12 +64,12 @@ class BubbleService : Service(),
     private lateinit var wm: WindowManager
     private lateinit var timer: SleepTimerManager
 
-    private var bubble: BubbleView? = null
-    private var bubbleParams: WindowManager.LayoutParams? = null
+    private var pill: PillView? = null
+    private var pillParams: WindowManager.LayoutParams? = null
 
     private var lockOverlay: LockOverlay? = null
     private var dimOverlay: DimOverlay? = null
-    private var menu: AppMenu? = null
+    private var menu: MenuSheet? = null
 
     private var locked = false
     private var dimmed = false
@@ -65,14 +80,24 @@ class BubbleService : Service(),
     private var restackPending = false
     private var dragged = false
     private var longPressFired = false
+    /** True when this gesture only revealed the pill and must not also lock the screen. */
+    private var revealOnlyTap = false
     private var downRawX = 0f
     private var downRawY = 0f
     private var downX = 0
     private var downY = 0
 
+    /** True while the pill is deliberately expanded (peek / reveal). */
+    private var revealed = false
+
     private var fadeAnim: ValueAnimator? = null
     private var snapAnim: ValueAnimator? = null
+    private var holdAnim: ValueAnimator? = null
+    private var ticker: Runnable? = null
     private var screenReceiver: ScreenStateReceiver? = null
+
+    private var a11yCheckedAt = 0L
+    private var a11yEnabled = false
 
     private val touchSlop: Int by lazy { ViewConfiguration.get(this).scaledTouchSlop }
 
@@ -98,14 +123,20 @@ class BubbleService : Service(),
         timer.onChanged = {
             updateNotification()
             menu?.refreshCountdown()
+            if (revealed) applyPillState()
+            updateTicker()
         }
         timer.onFired = { onTimerFired() }
         SleepTimerManager.instance = timer
 
         Prefs.sp(this).registerOnSharedPreferenceChangeListener(this)
         addBubble()
+        if (ownUiVisible) fadeTo(0f, 0L)
         instance = this
         updateNotification()
+
+        // A timer that survived a restart deserves a first look.
+        if (timer.isActive()) revealPill(STARTUP_PEEK_MS)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -113,6 +144,7 @@ class BubbleService : Service(),
 
         when (intent?.action) {
             ACTION_STOP -> {
+                Prefs.setBubbleEnabled(this, false)
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -139,8 +171,11 @@ class BubbleService : Service(),
         handler.removeCallbacksAndMessages(null)
         fadeAnim?.cancel()
         snapAnim?.cancel()
+        holdAnim?.cancel()
         fadeAnim = null
         snapAnim = null
+        holdAnim = null
+        ticker = null
 
         menu?.dismiss()
         menu = null
@@ -148,14 +183,14 @@ class BubbleService : Service(),
         dimOverlay = null
         lockOverlay?.hide()
         lockOverlay = null
-        bubble?.let { view ->
+        pill?.let { view ->
             try {
                 wm.removeViewImmediate(view)
             } catch (_: Throwable) {
             }
         }
-        bubble = null
-        bubbleParams = null
+        pill = null
+        pillParams = null
 
         unregisterScreenReceiver()
         try {
@@ -179,13 +214,13 @@ class BubbleService : Service(),
     // ------------------------------------------------------------------ bubble window
 
     private fun addBubble() {
-        if (bubble != null) return
+        if (pill != null) return
 
         val size = Ui.dp(this, Prefs.bubbleSizeDp(this).toFloat())
-        val view = BubbleView(this).apply {
+        val view = PillView(this).apply {
             setOnTouchListener(this@BubbleService)
             locked = this@BubbleService.locked
-            setAccentLocked(this@BubbleService.locked)
+            compact = true
         }
 
         val params = WindowManager.LayoutParams(
@@ -204,13 +239,13 @@ class BubbleService : Service(),
         val screen = Ui.realScreenSize(this)
         val savedX = Prefs.bubbleX(this)
         params.x = if (savedX < 0) {
-            (screen.x - size - Ui.dp(this, 6f)).coerceAtLeast(0)
+            (screen.x - size) / 2
         } else {
             savedX.coerceIn(0, (screen.x - size).coerceAtLeast(0))
         }
         val savedY = Prefs.bubbleY(this)
         params.y = if (savedY < 0) {
-            screen.y * 40 / 100
+            defaultPillY()
         } else {
             savedY.coerceIn(0, (screen.y - size).coerceAtLeast(0))
         }
@@ -221,14 +256,23 @@ class BubbleService : Service(),
             stopSelf()
             return
         }
-        bubble = view
-        bubbleParams = params
-        view.alpha = baseAlpha()
-        scheduleIdleFade(2_500L)
+        pill = view
+        pillParams = params
+        view.alpha = targetAlpha()
+        applyPillState(fade = false)
     }
 
     /**
-     * Re-adds every overlay so their z-order is always dim < lock < bubble < menu.
+     * Top-centre, just under the status bar — the original pill's resting spot. Falls back to a
+     * third of the screen when that would overlap a very tall status-bar area.
+     */
+    private fun defaultPillY(): Int {
+        val bars = Ui.systemBars(this)
+        return bars.x + Ui.dp(this, 24f)
+    }
+
+    /**
+     * Re-adds every overlay so their z-order is always dim < lock < pill < sheet.
      *
      * Never call this while a finger is down: removing the bubble's window in the middle of a
      * gesture makes the input system drop/re-target the stream, which can leak the tail of the
@@ -239,8 +283,8 @@ class BubbleService : Service(),
             restackPending = true
             return
         }
-        val view = bubble ?: return
-        val params = bubbleParams ?: return
+        val view = pill ?: return
+        val params = pillParams ?: return
         try {
             wm.removeViewImmediate(view)
         } catch (_: Throwable) {
@@ -254,20 +298,193 @@ class BubbleService : Service(),
         menu?.reattach()
     }
 
+    // ------------------------------------------------------------------ presence
+
+    /**
+     * True when the pill should disappear on its own after the peek. Unlocked + idle + no timer is
+     * the one state where it stays put; everything else (locked, dimmed, counting down) is a
+     * "nothing on screen until you touch it" state.
+     */
+    private fun autoHides(): Boolean =
+        Prefs.idleFade(this) && (locked || dimmed || timerPeekable())
+
+    /**
+     * A countdown can only be "peeked" if there is something to catch the touch: the lock/dim
+     * window, or the accessibility service for touches anywhere else. Without either, the pill
+     * stays visible with a timer so the countdown is still reachable — tapping it reveals it.
+     */
+    private fun timerPeekable(): Boolean = timer.isActive() && accessibilityEnabled()
+
+    /** Cached for a few seconds: Settings.Secure is a binder call and this runs on touches. */
+    private fun accessibilityEnabled(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (now - a11yCheckedAt > 10_000L) {
+            a11yCheckedAt = now
+            a11yEnabled = Locker.isAccessibilityEnabled(this)
+        }
+        return a11yEnabled
+    }
+
+    private fun baseAlpha(): Float = Prefs.bubbleAlpha(this)
+
+    private fun idleTarget(): Float {
+        if (!Prefs.idleFade(this)) return baseAlpha()
+        if (locked || dimmed || timer.isActive()) return 0f
+        return Prefs.idleAlpha(this)
+    }
+
+    private fun targetAlpha(): Float = when {
+        // Our own settings screen is in front: the pill would only sit on the header.
+        ownUiVisible -> 0f
+        revealed -> 1f
+        else -> idleTarget()
+    }
+
+    private val restRunnable = Runnable {
+        if (!running) return@Runnable
+        if (touching) {
+            scheduleRest(1_200L)
+            return@Runnable
+        }
+        revealed = false
+        applyPillState()
+    }
+
+    private fun scheduleRest(delayMs: Long) {
+        if (!running) return
+        handler.removeCallbacks(restRunnable)
+        handler.postDelayed(restRunnable, delayMs.coerceAtLeast(150L))
+    }
+
+    /** Show the expanded pill for [durationMs], then let it rest. */
+    private fun revealPill(durationMs: Long = PEEK_MS) {
+        if (!running || ownUiVisible) return
+        revealed = true
+        applyPillState()
+        scheduleRest(durationMs)
+    }
+
+    /**
+     * Called on any touch that reaches the app: the full-screen lock/dim window, the optional
+     * accessibility service, or the pill itself.
+     */
+    private fun onScreenTouch() {
+        if (!running || ownUiVisible) return
+        if (autoHides()) {
+            revealPill(PEEK_MS)
+        } else {
+            fadeTo(baseAlpha(), 120L)
+            scheduleRest(idleDelay())
+        }
+    }
+
+    private fun idleDelay(): Long = Prefs.idleFadeMs(this)
+
+    /**
+     * Recomputes what the pill should look like for the current state: compact disc vs capsule,
+     * the countdown, the hold hint, and the final alpha. Called on every state change instead of
+     * letting the states drift apart.
+     */
+    private fun applyPillState(fade: Boolean = true) {
+        val view = pill ?: return
+        val showCapsule = revealed
+
+        view.locked = locked || dimmed
+        view.holdable = showCapsule && (locked || dimmed)
+        view.hint = if (view.holdable) "Hold to unlock" else null
+        view.timerText = if (timer.isActive()) timer.remainingLabel() else null
+        view.compact = !(showCapsule && (view.hint != null || view.timerText != null))
+
+        resizeToContent()
+
+        if (fade) fadeTo(targetAlpha(), PRESENCE_ANIM_MS) else view.alpha = targetAlpha()
+        updateTicker()
+    }
+
+    private fun fadeTo(target: Float, duration: Long) {
+        val view = pill ?: return
+        fadeAnim?.cancel()
+        val safe = if (target < 0.01f) 0f else target
+        if (duration <= 0L || abs(view.alpha - safe) < 0.01f) {
+            view.alpha = safe
+            return
+        }
+        fadeAnim = ValueAnimator.ofFloat(view.alpha, safe).apply {
+            this.duration = duration
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { animator -> view.alpha = animator.animatedValue as Float }
+            start()
+        }
+    }
+
+    /** Grows/shrinks the overlay window to the pill's wanted size, keeping its centre. */
+    private fun resizeToContent() {
+        val view = pill ?: return
+        val params = pillParams ?: return
+        val size = Ui.dp(this, Prefs.bubbleSizeDp(this).toFloat())
+        val wanted = view.measurePill(size)
+        if (params.width == wanted.x && params.height == wanted.y) return
+
+        val centerX = params.x + params.width / 2
+        params.width = wanted.x
+        params.height = wanted.y
+        params.x = centerX - wanted.x / 2
+        clampPill(params)
+        try {
+            wm.updateViewLayout(view, params)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun clampPill(params: WindowManager.LayoutParams) {
+        val screen = Ui.realScreenSize(this)
+        val bars = Ui.systemBars(this)
+        params.x = params.x.coerceIn(0, (screen.x - params.width).coerceAtLeast(0))
+        params.y = params.y.coerceIn(
+            bars.x,
+            (screen.y - params.height - bars.y).coerceAtLeast(bars.x)
+        )
+    }
+
+    // ------------------------------------------------------------------ countdown
+
+    private fun updateTicker() {
+        val needed = running && timer.isActive() && revealed && pill != null
+        val current = ticker
+        if (needed) {
+            if (current == null) {
+                val job = object : Runnable {
+                    override fun run() {
+                        if (!running || !revealed || !timer.isActive()) {
+                            ticker = null
+                            return
+                        }
+                        pill?.timerText = timer.remainingLabel()
+                        resizeToContent()
+                        handler.postDelayed(this, 1_000L)
+                    }
+                }
+                ticker = job
+                handler.postDelayed(job, 1_000L)
+            }
+        } else if (current != null) {
+            handler.removeCallbacks(current)
+            ticker = null
+        }
+    }
+
     // ------------------------------------------------------------------ lock / dim
 
     private fun lock() {
         if (locked || !running) return
         locked = true
-        bubble?.locked = true
-        bubble?.setAccentLocked(true)
+        menu?.dismiss()
         if (lockOverlay == null) {
-            lockOverlay = LockOverlay(this).also { it.show() }
+            lockOverlay = LockOverlay(this) { onScreenTouch() }.also { it.show() }
         }
         restack()
-        wakeUpBubble(LOCK_INDICATOR_MS)
+        revealPill(LOCK_REVEAL_MS)
         updateNotification()
-        toast(getString(R.string.locked_toast))
     }
 
     private fun unlock() {
@@ -276,12 +493,9 @@ class BubbleService : Service(),
         setDimInternal(false)
         lockOverlay?.hide()
         lockOverlay = null
-        bubble?.locked = false
-        bubble?.setAccentLocked(false)
         restack()
-        wakeUpBubble()
+        revealPill(UNLOCK_REVEAL_MS)
         updateNotification()
-        toast(getString(R.string.unlocked_toast))
     }
 
     private fun setDim(on: Boolean) {
@@ -289,8 +503,12 @@ class BubbleService : Service(),
         if (on) {
             if (!locked) lock()
             setDimInternal(true)
+            revealed = true
+            applyPillState()
+            scheduleRest(PEEK_MS)
         } else {
             setDimInternal(false)
+            revealPill(UNLOCK_REVEAL_MS)
         }
         restack()
         menu?.setDim(dimmed)
@@ -303,7 +521,7 @@ class BubbleService : Service(),
         handler.removeCallbacks(zeroBrightnessWatchdog)
         if (on) {
             dimStartedAt = SystemClock.elapsedRealtime()
-            dimOverlay = DimOverlay(this).also { it.show(dimBrightness()) }
+            dimOverlay = DimOverlay(this) { onScreenTouch() }.also { it.show(dimBrightness()) }
             if (Prefs.zeroBrightness(this)) {
                 // Some panels go dark for 0f without ever broadcasting ACTION_SCREEN_OFF.
                 handler.postDelayed(zeroBrightnessWatchdog, ZERO_BRIGHTNESS_PROBE_MS)
@@ -338,7 +556,8 @@ class BubbleService : Service(),
 
     //noinspection ClickableViewAccessibility
     override fun onTouch(v: View, event: MotionEvent): Boolean {
-        val params = bubbleParams ?: return false
+        val params = pillParams ?: return false
+        val view = pill ?: return false
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -350,9 +569,25 @@ class BubbleService : Service(),
                 downX = params.x
                 downY = params.y
                 snapAnim?.cancel()
-                handler.removeCallbacks(idleFadeRunnable)
-                fadeTo(baseAlpha(), 100L)
-                handler.postDelayed(longPressRunnable, if (locked) HOLD_UNLOCK_MS else HOLD_MENU_MS)
+                view.setPressedLook(true)
+                handler.removeCallbacks(restRunnable)
+
+                val wasRevealed = revealed
+                // A hidden pill's first tap is "show me", not "act"; a resting pill's tap locks.
+                revealOnlyTap = !wasRevealed && (locked || dimmed || timer.isActive())
+                if (!revealed) {
+                    // First touch reveals the capsule; it must not act on the same gesture.
+                    revealPill(PEEK_MS)
+                } else {
+                    fadeTo(1f, 100L)
+                }
+
+                if (locked || dimmed) {
+                    // Reveal-then-hold in one gesture: a quick tap just reveals, holding unlocks.
+                    startHoldUnlock()
+                } else {
+                    handler.postDelayed(longPressRunnable, HOLD_MENU_MS)
+                }
             }
 
             MotionEvent.ACTION_MOVE -> {
@@ -361,6 +596,8 @@ class BubbleService : Service(),
                 if (!dragged && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
                     dragged = true
                     handler.removeCallbacks(longPressRunnable)
+                    cancelHold(reset = true)
+                    view.setPressedLook(false)
                     menu?.dismiss()
                 }
                 if (dragged) moveBubble(downX + dx.toInt(), downY + dy.toInt())
@@ -368,24 +605,34 @@ class BubbleService : Service(),
 
             MotionEvent.ACTION_UP -> {
                 touching = false
+                view.setPressedLook(false)
                 handler.removeCallbacks(longPressRunnable)
-                // A long press has already been handled: the finger coming up is not a tap.
-                if (dragged) snapToEdge() else if (!longPressFired) handleTap()
+                if (dragged) {
+                    snapToEdge()
+                } else if (locked || dimmed) {
+                    cancelHold(reset = true)
+                } else if (!longPressFired && !revealOnlyTap) {
+                    handleTap()
+                }
+                revealOnlyTap = false
                 if (restackPending) {
                     restackPending = false
                     restack()
                 }
-                scheduleIdleFade(idleDelay())
+                scheduleRest(PEEK_MS)
             }
 
             MotionEvent.ACTION_CANCEL -> {
                 touching = false
+                revealOnlyTap = false
+                view.setPressedLook(false)
                 handler.removeCallbacks(longPressRunnable)
+                cancelHold(reset = true)
                 if (restackPending) {
                     restackPending = false
                     restack()
                 }
-                scheduleIdleFade(idleDelay())
+                scheduleRest(PEEK_MS)
             }
         }
         return true
@@ -396,20 +643,76 @@ class BubbleService : Service(),
             menu?.dismiss()
             return
         }
-        // While locked a single tap is ignored on purpose: only the deliberate hold unlocks.
-        if (!locked) lock()
+        // With a timer/peek state the first tap only reveals the countdown; the next one locks.
+        if (!revealed && (locked || dimmed || timer.isActive())) {
+            revealPill(PEEK_MS)
+            return
+        }
+        lock()
     }
 
     private val longPressRunnable = Runnable {
-        val view = bubble ?: return@Runnable
+        val view = pill ?: return@Runnable
         longPressFired = true
         view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-        if (locked) unlock() else openMenu()
+        if (locked || dimmed) startHoldUnlock() else openMenu()
     }
 
+    // ------------------------------------------------------------ hold to unlock
+
+    /**
+     * The deliberate unlock gesture: keep a finger on the revealed pill for [HOLD_UNLOCK_MS]
+     * while the amber ring fills. Releasing early deflates the ring and does nothing.
+     */
+    private fun startHoldUnlock() {
+        val view = pill ?: return
+        if (!locked && !dimmed) return
+        holdAnim?.cancel()
+        longPressFired = true
+        view.holdProgress = 0f
+        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        holdAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = HOLD_UNLOCK_MS
+            interpolator = LinearInterpolator()
+            addUpdateListener { animator -> view.holdProgress = animator.animatedValue as Float }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (view.holdProgress >= 0.999f && (locked || dimmed)) finishUnlock(view)
+                }
+            })
+            start()
+        }
+    }
+
+    private fun finishUnlock(view: PillView) {
+        longPressFired = true
+        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        view.holdProgress = 1f
+        view.showCheck = true
+        handler.postDelayed({ if (pill === view) view.showCheck = false }, CHECK_FLASH_MS)
+        unlock()
+    }
+
+    /** Retract the ring. [reset] also cancels the running animator. */
+    private fun cancelHold(reset: Boolean) {
+        val view = pill ?: return
+        if (reset) {
+            holdAnim?.cancel()
+            holdAnim = null
+        }
+        if (view.holdProgress <= 0f) return
+        ValueAnimator.ofFloat(view.holdProgress, 0f).apply {
+            duration = 160L
+            addUpdateListener { animator -> view.holdProgress = animator.animatedValue as Float }
+            start()
+        }
+    }
+
+    // ------------------------------------------------------------------ drag
+
     private fun moveBubble(x: Int, y: Int) {
-        val view = bubble ?: return
-        val params = bubbleParams ?: return
+        val view = pill ?: return
+        val params = pillParams ?: return
         val screen = Ui.realScreenSize(this)
         val bars = Ui.systemBars(this)
         val maxX = (screen.x - params.width).coerceAtLeast(0)
@@ -424,8 +727,8 @@ class BubbleService : Service(),
     }
 
     private fun snapToEdge() {
-        val view = bubble ?: return
-        val params = bubbleParams ?: return
+        val view = pill ?: return
+        val params = pillParams ?: return
         val screen = Ui.realScreenSize(this)
         val targetX = if (params.x + params.width / 2 < screen.x / 2) 0 else screen.x - params.width
         if (params.x == targetX) {
@@ -451,81 +754,36 @@ class BubbleService : Service(),
     }
 
     private fun saveBubblePosition() {
-        val params = bubbleParams ?: return
+        val params = pillParams ?: return
         Prefs.saveBubblePosition(this, params.x, params.y)
-    }
-
-    // ------------------------------------------------------------------ idle fade
-
-    private val idleFadeRunnable = Runnable {
-        if (!touching) fadeTo(idleTarget(), IDLE_FADE_ANIM_MS)
-    }
-
-    private fun baseAlpha(): Float = Prefs.bubbleAlpha(this)
-
-    private fun idleTarget(): Float = when {
-        // The lock indicator always dims out after a moment, whatever the idle setting says.
-        locked -> LOCKED_IDLE_ALPHA
-        Prefs.idleFade(this) -> Prefs.idleAlpha(this)
-        else -> baseAlpha()
-    }
-
-    private fun idleDelay(): Long = if (locked) LOCK_INDICATOR_MS else Prefs.idleFadeMs(this)
-
-    private fun scheduleIdleFade(delay: Long) {
-        if (!running) return
-        handler.removeCallbacks(idleFadeRunnable)
-        handler.postDelayed(idleFadeRunnable, delay.coerceAtLeast(150L))
-    }
-
-    /**
-     * Back to full opacity + restart the idle countdown. Called on any interaction, and — when the
-     * optional accessibility service is enabled — on any touch anywhere on the screen.
-     */
-    private fun wakeUpBubble(holdMs: Long = idleDelay()) {
-        if (!running) return
-        val view = bubble ?: return
-        if (view.alpha < baseAlpha() - 0.01f) fadeTo(baseAlpha(), 120L)
-        scheduleIdleFade(holdMs)
-    }
-
-    private fun fadeTo(target: Float, duration: Long) {
-        val view = bubble ?: return
-        fadeAnim?.cancel()
-        if (duration <= 0L || abs(view.alpha - target) < 0.01f) {
-            view.alpha = target
-            return
-        }
-        fadeAnim = ValueAnimator.ofFloat(view.alpha, target).apply {
-            this.duration = duration
-            interpolator = DecelerateInterpolator()
-            addUpdateListener { animator -> view.alpha = animator.animatedValue as Float }
-            start()
-        }
     }
 
     // ------------------------------------------------------------------ menu
 
     private fun openMenu() {
-        val params = bubbleParams ?: return
-        val m = menu ?: AppMenu(
+        val sheet = menu ?: MenuSheet(
             ctx = this,
             onAction = { action -> onMenuAction(action) },
             timerLabel = { if (timer.isActive()) timer.remainingLabel() else null }
         ).also { menu = it }
-        m.setDim(dimmed)
-        // The menu is added after the bubble, so it is already on top: no re-stack needed here.
-        m.show(params.x, params.y)
+        // The sheet is added after the pill, so it is already on top: no re-stack needed here.
+        sheet.show()
+        sheet.setDim(dimmed)
+        scheduleRest(PEEK_MS)
     }
 
     private fun onMenuAction(action: String) {
         when {
-            action == AppMenu.ACT_DIM -> setDim(!dimmed)
-            action == AppMenu.ACT_SETTINGS -> openSettings(focusTimer = false)
-            action == AppMenu.ACT_CUSTOM -> openSettings(focusTimer = true)
-            action == AppMenu.ACT_QUIT -> stopSelf()
-            action.startsWith(AppMenu.ACT_TIMER) -> {
-                val minutes = action.removePrefix(AppMenu.ACT_TIMER).toIntOrNull() ?: 0
+            action == MenuSheet.ACT_DIM_ON -> setDim(true)
+            action == MenuSheet.ACT_DIM_OFF -> setDim(false)
+            action == MenuSheet.ACT_SETTINGS -> openSettings(focusTimer = false)
+            action == MenuSheet.ACT_CUSTOM -> openSettings(focusTimer = true)
+            action == MenuSheet.ACT_QUIT -> {
+                Prefs.setBubbleEnabled(this, false)
+                stopSelf()
+            }
+            action.startsWith(MenuSheet.ACT_TIMER) -> {
+                val minutes = action.removePrefix(MenuSheet.ACT_TIMER).toIntOrNull() ?: 0
                 if (minutes > 0) startTimer(minutes) else cancelTimer()
             }
         }
@@ -548,7 +806,8 @@ class BubbleService : Service(),
         updateScreenReceiver()
         updateNotification()
         menu?.refreshCountdown()
-        toast(getString(R.string.timer_set, minutes))
+        // The pill itself now shows the countdown — no toast on top of it.
+        revealPill(TIMER_REVEAL_MS)
     }
 
     private fun cancelTimer() {
@@ -556,6 +815,7 @@ class BubbleService : Service(),
         updateScreenReceiver()
         updateNotification()
         menu?.refreshCountdown()
+        revealPill(UNLOCK_REVEAL_MS)
     }
 
     /** The alarm already locked the screen in [SleepTimerReceiver]; only refresh local state. */
@@ -563,7 +823,7 @@ class BubbleService : Service(),
         updateScreenReceiver()
         updateNotification()
         menu?.refreshCountdown()
-        toast(getString(R.string.timer_fired))
+        updateTicker()
     }
 
     // ------------------------------------------------------------------ screen state
@@ -619,28 +879,25 @@ class BubbleService : Service(),
         }
     }
 
-    override fun onSharedPreferenceChanged(sp: SharedPreferences?, key: String?) {
-        when (key) {
-            Prefs.BUBBLE_SIZE_DP -> resizeBubble()
-            Prefs.BUBBLE_ALPHA -> if (!touching) fadeTo(baseAlpha(), 150L)
-            Prefs.IDLE_ALPHA, Prefs.IDLE_FADE -> scheduleIdleFade(idleDelay())
+    /** Called by [SettingsActivity] while its own screen is in front. */
+    private fun onOwnUiVisible(visible: Boolean) {
+        revealed = false
+        if (visible) {
+            handler.removeCallbacks(restRunnable)
+            fadeTo(0f, 140L)
+        } else {
+            applyPillState()
         }
     }
 
-    private fun resizeBubble() {
-        val view = bubble ?: return
-        val params = bubbleParams ?: return
-        val size = Ui.dp(this, Prefs.bubbleSizeDp(this).toFloat())
-        if (params.width == size && params.height == size) return
-        params.width = size
-        params.height = size
-        val screen = Ui.realScreenSize(this)
-        val bars = Ui.systemBars(this)
-        params.x = params.x.coerceIn(0, (screen.x - size).coerceAtLeast(0))
-        params.y = params.y.coerceIn(bars.x, (screen.y - size - bars.y).coerceAtLeast(bars.x))
-        try {
-            wm.updateViewLayout(view, params)
-        } catch (_: Throwable) {
+    override fun onSharedPreferenceChanged(sp: SharedPreferences?, key: String?) {
+        when (key) {
+            Prefs.BUBBLE_SIZE_DP -> {
+                applyPillState(fade = false)
+                resizeToContent()
+            }
+            Prefs.BUBBLE_ALPHA -> if (!touching) fadeTo(targetAlpha(), 150L)
+            Prefs.IDLE_ALPHA, Prefs.IDLE_FADE -> applyPillState()
         }
     }
 
@@ -663,19 +920,33 @@ class BubbleService : Service(),
         const val ACTION_CANCEL_TIMER = "com.impel.touchlock.action.CANCEL_TIMER"
         const val EXTRA_MINUTES = "minutes"
 
-        private const val HOLD_UNLOCK_MS = 1500L
-        private const val HOLD_MENU_MS = 450L
-        private const val LOCK_INDICATOR_MS = 3000L
-        private const val LOCKED_IDLE_ALPHA = 0.35f
-        private const val IDLE_FADE_ANIM_MS = 260L
+        /** How long a screen tap keeps the pill on screen. */
+        private const val PEEK_MS = 5_000L
+        private const val STARTUP_PEEK_MS = 4_000L
+        private const val TIMER_REVEAL_MS = 4_000L
+        private const val LOCK_REVEAL_MS = 3_200L
+        private const val UNLOCK_REVEAL_MS = 2_600L
+        private const val HOLD_UNLOCK_MS = 1_200L
+        private const val HOLD_MENU_MS = 420L
+        private const val CHECK_FLASH_MS = 900L
+        private const val PRESENCE_ANIM_MS = 220L
         private const val SNAP_ANIM_MS = 160L
-        private const val SCREEN_OFF_LEARN_MS = 2500L
+        private const val SCREEN_OFF_LEARN_MS = 2_500L
         private const val ZERO_BRIGHTNESS_PROBE_MS = 900L
 
         @Volatile
         private var instance: BubbleService? = null
 
+        /** True while our own settings screen is in front, even before the service starts. */
+        @Volatile
+        private var ownUiVisible = false
+
         fun isRunning(): Boolean = instance != null
+
+        fun setOwnUiVisible(ctx: Context, visible: Boolean) {
+            ownUiVisible = visible
+            instance?.onOwnUiVisible(visible)
+        }
 
         fun start(ctx: Context) {
             val intent = Intent(ctx, BubbleService::class.java).setAction(ACTION_START)
@@ -696,7 +967,7 @@ class BubbleService : Service(),
 
         /** Called by [LockAccessibilityService] when the user touches the screen anywhere. */
         fun onUserTouchGlobal() {
-            instance?.wakeUpBubble()
+            instance?.onScreenTouch()
         }
     }
 }

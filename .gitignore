@@ -28,3 +28,6 @@ keystore.properties
 # The sideloadable builds published for download on a phone (see README §2).
 # Everything else matching *.apk above stays untracked.
 !/dist/*.apk
+
+# Local emulator tooling (not part of the project)
+/.tooling/
